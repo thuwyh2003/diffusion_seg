@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 from pycocotools.mask import encode as rle_encode
 from tqdm import tqdm
-
+import scipy.io as sio
 
 def get_bbox_from_binary_seg(seg):
     x_slices = np.max(seg, axis=0)
@@ -128,27 +128,76 @@ def create_coco_one_segment_per_image_dataset(samples: dict,
         if not os.path.exists(fname):
             print('Could not find segmentation file:', fname)
             exit()
-        seg = cv2.imread(fname, cv2.IMREAD_UNCHANGED)
-        mask = (np.max(seg, axis=2) > 0).astype(int) if len(seg.shape) > 2 else (seg > 0).astype(int)
-        rle = rle_encode(np.asfortranarray(mask.astype(np.uint8)))
-        out['annotations'].append({
-            'id': ann_id,
-            'image_id': img_id,
-            'category_id': 0,  # Zero for foreground as we defined earlier
-            'segmentation': {
-                'size': list(rle['size']),
-                'counts': rle['counts'].decode('ascii')  # Based on this: https://github.com/cocodataset/cocoapi/issues/70
-            },
-            'area': int(np.sum(mask)),
-            'bbox': get_bbox_from_binary_seg(mask),
-            'iscrowd': 0  # We have purely segmentation, so we set it to zero always
-        })
+            
+        if fname.lower().endswith(".mat"):
+            mat=sio.loadmat(fname)
+            seg=mat['groundTruth']
+            
+            if isinstance(seg,np.ndarray):
+                seg=seg[0][0][0][0][0]
+                # print(type(seg))
+            seg=seg.astype(np.uint8)
+            
+        else:
+            seg = cv2.imread(fname, cv2.IMREAD_UNCHANGED)
+            
 
+        # mask = (np.max(seg, axis=2) > 0).astype(int) if len(seg.shape) > 2 else (seg > 0).astype(int)
+        # rle = rle_encode(np.asfortranarray(mask.astype(np.uint8)))
+        
+        # out['annotations'].append({
+        #     'id': ann_id,
+        #     'image_id': img_id,
+        #     'category_id': 0,  # Zero for foreground as we defined earlier
+        #     'segmentation': {
+        #         'size': [rle['size'][0], rle['size'][1]],
+        #         'counts': rle['counts'].decode('ascii')  # Based on this: https://github.com/cocodataset/cocoapi/issues/70
+        #     },
+        #     'area': int(np.sum(mask)),
+        #     'bbox': get_bbox_from_binary_seg(mask),
+        #     'iscrowd': 0  # We have purely segmentation, so we set it to zero always
+        #     })
+        
+        ann_ids = np.unique(seg)
+        ann_ids = ann_ids[ann_ids > 0]  # 实例 id
+
+        for ann_id in ann_ids:
+            mask = (seg == ann_id)
+            
+            rle = rle_encode(mask)
+            out['annotations'].append({
+                'id': ann_id,
+                'image_id': img_id,
+                'category_id': 0,
+                'segmentation': {
+                    'size': [int(rle['size'][0]),int(rle['size'][1])],
+                    'counts': rle['counts'].decode('ascii')
+                },
+                'area': int(mask.sum()),
+                'bbox': [float(x) for x in get_bbox_from_binary_seg(mask)],
+                'iscrowd': 0
+            })
+    out = to_py_type(out)
     os.makedirs(os.path.split(out_fname)[0], exist_ok=True)
     with open(out_fname, 'w', encoding='utf-8') as f:
         json.dump(out, f, indent=4)
     print('Created file:', out_fname)
 
+
+
+def to_py_type(obj):
+    if isinstance(obj, dict):
+        return {k: to_py_type(v) for k, v in obj.items()}
+    elif isinstance(obj, list):
+        return [to_py_type(x) for x in obj]
+    elif isinstance(obj, np.integer):
+        return int(obj)
+    elif isinstance(obj, np.floating):
+        return float(obj)
+    elif isinstance(obj, np.ndarray):
+        return obj.tolist()
+    else:
+        return obj
 
 def convert_fbrs_dataset(images_folder,
                          segments_folder,
@@ -157,7 +206,7 @@ def convert_fbrs_dataset(images_folder,
                          download_url=None,
                          target_download_directory=None):
     # Download data
-    download_and_extract_zip(download_url, target_download_directory)
+    # download_and_extract_zip(download_url, target_download_directory)
 
     # Collect samples
     samples = collect_samples_from_folders(
@@ -255,7 +304,7 @@ def prepare_fbrs_datasets(grabcut=True, berkeley=True, sbd=True, davis=True, bra
     # Based on this repository: https://github.com/SamsungLabs/fbrs_interactive_segmentation?tab=readme-ov-file
     if grabcut:
         convert_fbrs_dataset(
-            download_url='https://github.com/saic-vul/fbrs_interactive_segmentation/releases/download/v1.0/GrabCut.zip',
+            download_url='https://github.com/saic-vul/fbrs_interactive_segmentation/releases/download/v1.0/GrabCutDataset.zip',
             target_download_directory='./datasets/raw',
             images_folder='./datasets/raw/GrabCut/data_GT',
             segments_folder='./datasets/raw/GrabCut/boundary_GT',

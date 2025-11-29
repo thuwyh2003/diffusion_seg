@@ -13,11 +13,12 @@ from pycocotools import coco
 from config import dataset_registry
 from src.m2n2_model import M2N2SegmentationModel
 from src.stable_diffusion_2_attention_aggregator import StableDiffusion2AttentionAggregator
-
-
+import matplotlib.pyplot as plt
+from PIL import Image
+import time
 def click_center_of_error_region(pred_mask: np.ndarray,
-                                 gt_mask: np.ndarray,
-                                 unassigned_mask: np.ndarray):
+                                gt_mask: np.ndarray,
+                                unassigned_mask: np.ndarray):
     # Get the potential wrong area where either a FP or FN in all pixels which have segmentation
     wrong_mask = ((pred_mask != gt_mask) * (1 - unassigned_mask)).astype(int)
     if np.sum(wrong_mask) == 0:
@@ -33,11 +34,21 @@ def click_center_of_error_region(pred_mask: np.ndarray,
     return point_position, bool(gt_mask[point_position[1], point_position[0]] == 1)
 
 
+def calculate_iou(pred,gt):
+    assert pred.shape == gt.shape
+    pred = pred.cpu().numpy()
+    
+    OR = int(np.sum(np.logical_or(pred,gt)))
+    AND = int(np.sum(np.logical_and(pred,gt)))
+    iou = AND/OR
+    return iou
+
+
 def evaluate_pipeline_by_false_area_clicking(img: np.ndarray,
-                                             gt_mask: np.ndarray,
-                                             unassigned_mask: np.ndarray,
-                                             model,
-                                             max_num_point_prompts):
+                                            gt_mask: np.ndarray,
+                                            unassigned_mask: np.ndarray,
+                                            model,
+                                            max_num_point_prompts):
 
     masks = np.zeros((max_num_point_prompts + 1, img.shape[0], img.shape[1]), dtype=int)
     points = []
@@ -58,7 +69,19 @@ def evaluate_pipeline_by_false_area_clicking(img: np.ndarray,
         # ax2.imshow(gt_mask, alpha=.5)
         # plt.show()
         masks[i + 1] = model_out.cpu().numpy()
+        iou=calculate_iou(model_out,gt_mask)
+        print('iou',iou)
+        if iou>0.9:
+            break
         
+        
+        
+    gt_mask = gt_mask.astype(np.uint8)
+    masks = masks.astype(np.uint8)
+    # combined = np.hstack(np.concatenate([[gt_mask], masks], axis=0))  
+    # combined = combined*255
+    # Image.fromarray(combined).save("/root/m2n2/outputs/points.png")
+    
     return {
         'masks': masks[1:],
         'points': np.array(points, dtype=int),
@@ -106,7 +129,7 @@ def get_metrics_from_coco_outs(per_num_clicks_evaluations):
         metrics[f'mIoU_{j + 1}pts_per_ann_id'] = ious_per_ann_id
     return metrics
 
-
+from PIL import Image
 def evaluate_model_on_coco_object_dataset(model,
                                           image_folder,
                                           annotation_fname,
@@ -127,8 +150,9 @@ def evaluate_model_on_coco_object_dataset(model,
         imgIds = imgIds[:num_random_image_ids]
 
     per_num_clicks_evaluations = [[] for _ in range(max_num_prompt_points)]
+    
     for img_idx, imgId in enumerate(pbar := tqdm(imgIds, f'Evaluating {model.__class__.__name__} on {annotation_fname}')):
-        
+        begin_time=time.time()
         # -------------------------
         # Load Image and Annotation
         # -------------------------
@@ -142,8 +166,13 @@ def evaluate_model_on_coco_object_dataset(model,
         # Decode all segmentation masks
         # -----------------------------
         gt_masks = np.zeros((len(annotations), img.shape[0], img.shape[1]), dtype=int)
+        # gt_masks = np.zeros((len(annotations), img.shape[1], img.shape[0]), dtype=int)
+        
         for ann_idx, annotation in enumerate(annotations):
             gt_masks[ann_idx] = cocoGt.annToMask(annotation)
+            # print("annotation",annotation)
+            # print(cocoGt.annToMask(annotation))
+            # Image.fromarray(cocoGt.annToMask(annotation)*255).save(f"/root/m2n2/ann_mask{ann_idx}.png")
         assigned_mask = np.ones(gt_masks.shape[1:], dtype=int) if treat_unassigned_as_background else np.max(gt_masks, axis=0)
         unassigned_mask = 1 - assigned_mask
         
@@ -151,6 +180,8 @@ def evaluate_model_on_coco_object_dataset(model,
         # Perform Segmentation
         # --------------------
         predictions = []
+        
+        Image.fromarray(np.concatenate(gt_masks.astype(np.uint8),axis=1)*255).save(f"/root/m2n2/outputs/gt_masks.png")
         for ann_idx, gt_mask in enumerate(gt_masks):
             pred = evaluate_pipeline_by_false_area_clicking(
                 img=img,
@@ -160,7 +191,8 @@ def evaluate_model_on_coco_object_dataset(model,
                 max_num_point_prompts=max_num_prompt_points,
             )
             predictions.append(pred)
-
+            # print(pred)
+            # break
         # --------
         # Evaluate
         # --------
@@ -194,7 +226,9 @@ def evaluate_model_on_coco_object_dataset(model,
             miou = current_metrics[f'mIoU_{j + 1}pts']
             postfix_txt.append(f'{j + 1}pt:{miou:.3f}')
         pbar.set_postfix_str(' '.join(postfix_txt))
-
+        
+        end_time=time.time()
+        print(f"第{img_idx}张图片,共有{len(annotations)}个instance,耗时{end_time-begin_time}")
     return get_metrics_from_coco_outs(per_num_clicks_evaluations)
 
 
@@ -245,6 +279,7 @@ def main():
             dataset_key=dataset_key,
             model=model,
             max_num_prompt_points=20,
+            num_random_image_ids=10,
             treat_unassigned_as_background=True,
             out_metrics_fname=f'./out/{dataset_key}_metrics.json'
         )

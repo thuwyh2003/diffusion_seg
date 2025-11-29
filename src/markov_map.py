@@ -2,6 +2,8 @@ import numpy as np
 import torch
 
 from src.utils import create_single_point_heatmap, joint_bilateral_upsampling
+# from utils import create_single_point_heatmap, joint_bilateral_upsampling
+
 from numba import njit
 
 @njit
@@ -89,6 +91,7 @@ def flood_fill_with_min_threshold(heatmap: np.ndarray, start_point):
 
     # Push the starting pixel to the heap with 0 threshold
     heap_size = heap_push(heap, heap_size, 0.0, start_y, start_x)
+    
     # min_threshold_map[start_y, start_x] = 0.0
 
     # 4-connected neighbors (up, down, left, right)
@@ -217,3 +220,11 @@ def create_markov_map_from_point(image: np.ndarray,
         ), dtype=A_tensor.dtype, device=A_tensor.device)
     else:
         return highres_semantic_markov_map
+
+
+
+if __name__ == "__main__":
+    ori=np.array([[10,10,10,10,10],[2,10,8,8,10],[1,10,5,2,7],[10,10,7,10,10],[10,10,10,10,10]])
+    print(ori)
+    flood=flood_fill_with_min_threshold(ori,(2,2))
+    print(flood)

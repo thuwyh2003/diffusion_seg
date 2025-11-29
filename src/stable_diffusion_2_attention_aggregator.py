@@ -15,7 +15,7 @@ class AttnProcessor2_0Wrapper(AttnProcessor2_0):
     Processor for implementing scaled dot-product attention (enabled by default if you're using PyTorch 2.0).
     """
 
-    def __init__(self, other, path=None, callback_func=None):
+    def __init__(self, other, path=None, callback_func=None, cross_callback_func=None):
         super().__init__()
 
         # copy all members of the class we want to wrap
@@ -23,8 +23,11 @@ class AttnProcessor2_0Wrapper(AttnProcessor2_0):
 
         # Adding our own members for tracking
         self.path = path
-        self.wrapper_callback_func = callback_func
-
+        # self.wrapper_callback_func = callback_func
+        self.self_callback_func = callback_func
+        self.cross_callback_func = cross_callback_func
+        self.current_callback_func = None
+        
     def scaled_dot_product_attention(self, query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None) -> torch.Tensor:
         L, S = query.size(-2), key.size(-2)
         scale_factor = 1 / math.sqrt(query.size(-1)) if scale is None else scale
@@ -46,8 +49,10 @@ class AttnProcessor2_0Wrapper(AttnProcessor2_0):
         attn_weight = torch.softmax(attn_weight, dim=-1)
 
         # Calling callback (we don't want dropout, so we do this before dropout is applied)
-        if self.wrapper_callback_func is not None:
-            attn_weight = self.wrapper_callback_func(self.path, attn_weight)
+        
+        print(self.current_callback_func)
+        if self.current_callback_func is not None:
+            attn_weight = self.current_callback_func(self.path, attn_weight)
 
         # Continue as normal
         attn_weight = torch.dropout(attn_weight, dropout_p, train=True)
@@ -67,6 +72,13 @@ class AttnProcessor2_0Wrapper(AttnProcessor2_0):
             deprecation_message = "The `scale` argument is deprecated and will be ignored. Please remove it, as passing it will raise an error in the future. `scale` should directly be passed while calling the underlying pipeline component i.e., via `cross_attention_kwargs`."
             deprecate("scale", "1.0.0", deprecation_message)
 
+        if encoder_hidden_states is None:
+            self.current_callback_func = self.self_callback_func
+        else:
+            self.current_callback_func = self.cross_callback_func
+        
+        # self.current_callback(self.path,attn.last_attn_probs)
+        
         residual = hidden_states
         if attn.spatial_norm is not None:
             hidden_states = attn.spatial_norm(hidden_states, temb)
@@ -137,7 +149,7 @@ class AttnProcessor2_0Wrapper(AttnProcessor2_0):
         return hidden_states
 
 
-def sd2_inject_attention_wrappers(module, callback_func=None, path='', collect_wrappers=None) -> dict:
+def sd2_inject_attention_wrappers(module, callback_func=None, cross_callback_func=None, path='', collect_wrappers=None) -> dict:
     """
     module: stable diffusion pipe.unet as input
     callback_func: Will be called whenever the self attention is used. Parameters are (path: str, x: torch.Tensor) and expects to return a
@@ -145,22 +157,28 @@ def sd2_inject_attention_wrappers(module, callback_func=None, path='', collect_w
     """
     if collect_wrappers is None:
         collect_wrappers = dict()
-
+    # print(module,isinstance(module,Attention))
     if isinstance(module, Attention):
         if not isinstance(module.processor, AttnProcessor2_0):
             print('Can not track this type of attention processor', module.processor.__class__.__name__)
             print('Expected AttnProcessor2_0')
             exit()
-        module.set_processor(AttnProcessor2_0Wrapper(module.processor, path=path, callback_func=callback_func))
+        # self_wrapper = AttnProcessor2_0Wrapper(module.processor, path=path, callback_func=callback_func)
+        wrapper = AttnProcessor2_0Wrapper(module.processor, path=path, callback_func=callback_func, cross_callback_func=cross_callback_func)
+        print("---module---")
+        print(module)
+        module.set_processor(wrapper)
         collect_wrappers[path] = module.processor
         return collect_wrappers
     elif hasattr(module, 'children'):
         for k, v in list(module.named_children()):
-            sd2_inject_attention_wrappers(v, callback_func, path + '.' + k, collect_wrappers)
+            print("path",path,"k",k)
+            # breakpoint()
+            sd2_inject_attention_wrappers(v, callback_func, cross_callback_func, path + '.' + k, collect_wrappers)
     return collect_wrappers
 
 
-def sd2_perform_single_image_diffusion_step(pipe, img: np.ndarray, timestep, device, torch_dtype):
+def sd2_perform_single_image_diffusion_step(pipe, img: np.ndarray, timestep, device, torch_dtype, clicks):
     """
     img: (H, W, 3) dtype is np.uint8. H and W should be divisible by 64
     callback_func: expects 2 parameters (path, x: torch.Tensor). It should return an attention tensor in the same shape, dtype and on the same device as x.
@@ -168,12 +186,19 @@ def sd2_perform_single_image_diffusion_step(pipe, img: np.ndarray, timestep, dev
     """
 
     # prompt_embeds shape [1, 77, 1024], (batch_size, ?, resolution_h, resolution_w)
-    prompt_embeds, negative_prompt_embeds = pipe.encode_prompt('', device, 1, False)
+    
+    if clicks:   # 列表非空才用伪文本
+        H,W = img.shape[0], img.shape[1]
+        prompt_embeds = clicks_to_pseudo_tokens(pipe, clicks, H, W, device)
+        negative_embeds = torch.zeros_like(prompt_embeds)   # 无负提示
+    else:  
+        print("----clicks is None----")
+        prompt_embeds, negative_prompt_embeds = pipe.encode_prompt('', device, 1, False)
     preprocessed_image = pipe.image_processor.preprocess(img / 255).to(torch_dtype).to(device)
-
     # init_latents shape [1, 4, 96, 96], (batch_size, ?, resolution_h, resolution_w)
     init_latents = pipe.vae.config.scaling_factor * pipe.vae.encode(preprocessed_image).latent_dist.mode()
-
+        
+    print("prompt_embeds",prompt_embeds)
     with torch.no_grad():
         # Do one iteration
         _ = pipe.unet(
@@ -185,7 +210,17 @@ def sd2_perform_single_image_diffusion_step(pipe, img: np.ndarray, timestep, dev
             added_cond_kwargs=None,
             return_dict=False,
         )[0]
-
+        
+        
+def clicks_to_pseudo_tokens(pipe, clicks, H, W, device):
+    with torch.no_grad():
+        empty_tokens = pipe.tokenizer([''], return_tensors='pt', padding='max_length', max_length=77).input_ids.to(device)
+        prompt_embeds = pipe.text_encoder(empty_tokens)[0]    
+    coord = torch.tensor([[x/W, y/H, flag] for x,y,flag in clicks], device=prompt_embeds.device, dtype=prompt_embeds.dtype)
+    num_click = len(clicks)
+    # assert num_click <= 3, '最多 3 个点击，每个 token 存 1 组坐标'
+    prompt_embeds[0, -num_click:, -num_click:] = coord  
+    return prompt_embeds
 
 class StableDiffusion2AttentionAggregator(object):
     def __init__(self,
@@ -207,8 +242,15 @@ class StableDiffusion2AttentionAggregator(object):
         self.torch_dtype = torch_dtype
 
         # Load pipe and setup callbacks
-        self.pipe = StableDiffusionImg2ImgPipeline.from_pretrained(hugging_face_model_id, torch_dtype=torch_dtype).to(device)
-        self.attention_wrappers = sd2_inject_attention_wrappers(self.pipe.unet, callback_func=self.collect_attention_tensors_callback)
+        # self.pipe = StableDiffusionImg2ImgPipeline.from_pretrained(hugging_face_model_id, torch_dtype=torch_dtype).to(device)
+        self.pipe = StableDiffusionImg2ImgPipeline.from_pretrained("/root/autodl-tmp/stable-diffusion-2-1-base",torch_dtype=torch_dtype).to(device)
+        
+        print("------pipe unet------")
+        # print(self.pipe.unet)
+        self.attention_wrappers = sd2_inject_attention_wrappers(self.pipe.unet, \
+                                                                callback_func=self.collect_attention_tensors_callback,\
+                                                                cross_callback_func=self.collect_cross_attention_tensors_callback)
+        print(self.attention_wrappers)
         self.path_to_weight_dict = dict()
         for attn_key in self.attention_wrappers.keys():
             if attn_key == '.down_blocks.0.attentions.0.transformer_blocks.0.attn1':
@@ -224,6 +266,11 @@ class StableDiffusion2AttentionAggregator(object):
             else:
                 weight = 0
             self.path_to_weight_dict[attn_key] = weight
+            
+        self.cross_path_to_weight_dict = dict()
+        for attn_key in self.attention_wrappers.keys():
+            if attn_key.endswith('attn2'):         
+                self.cross_path_to_weight_dict[attn_key] = 1.0
 
     def collect_attention_tensors_callback(self, path, x: torch.Tensor):
 
@@ -238,6 +285,7 @@ class StableDiffusion2AttentionAggregator(object):
         attn = attn.reshape(width, width, width, width)
 
         # We sum up directly to use less memory
+        print("self-attention callback")
         if self.current_merged_tensor is None:
             self.current_merged_tensor = attn * weight
         else:
@@ -245,21 +293,43 @@ class StableDiffusion2AttentionAggregator(object):
 
         # Return original unchanged x
         return x
+    
+    def collect_cross_attention_tensors_callback(self, path, x):
+        print("cross-attention callback")
+        weight = self.cross_path_to_weight_dict.get(path, 0)
+        if weight == 0:
+            return x
+        # 同上：平均 head & batch → reshape
+        attn = torch.mean(torch.mean(x.float(), dim=1), dim=0)
+        width = int(round(sqrt(attn.shape[-1])))
+        attn = attn.reshape(width, width, width, width)   # [128,128,128,128]
+        if self.current_cross_merged_tensor is None:
+            self.current_cross_merged_tensor = attn * weight
+        else:
+            self.current_cross_merged_tensor += attn * weight
+        return x
 
-    def extract_attention(self, image: np.ndarray) -> torch.Tensor:
+    def extract_attention(self, image: np.ndarray, clicks) -> torch.Tensor:
         """
         :param image: Image of arbitrary size in the shape of (H, W, 3) and dtype np.uint8
         :return: Attention Tensor in the shape of (h, w, h, w) with all elements >= 0 and the last 2 axis summing up to 1
         """
         self.current_merged_tensor = None
+        self.current_cross_merged_tensor = None
         sd2_perform_single_image_diffusion_step(
             pipe=self.pipe,
             img=cv2.resize(image, self.stable_diffusion_img_size, interpolation=cv2.INTER_AREA),
             timestep=self.timestep,
             device=self.device,
-            torch_dtype=self.torch_dtype
+            torch_dtype=self.torch_dtype,
+            clicks = clicks
         )
-        out = self.current_merged_tensor / torch.sum(self.current_merged_tensor.reshape(self.attn_target_resolution[1], self.attn_target_resolution[0], -1), dim=2)[:, :, None, None]
+        # out = self.current_merged_tensor / torch.sum(self.current_merged_tensor.reshape(self.attn_target_resolution[1], self.attn_target_resolution[0], -1), dim=2)[:, :, None, None]
+        A_self  = self.current_merged_tensor
+        A_cross = self.current_cross_merged_tensor
+        A_fused = 0.6 * A_self + 0.4 * A_cross if A_cross is not None else A_self
+        print(A_self)
+        out = A_fused /  torch.sum(A_fused.reshape(self.attn_target_resolution[1], self.attn_target_resolution[0], -1), dim=2)[:, :, None, None]
         return out
 
 

@@ -27,18 +27,21 @@ def visualize(image_rgb, point, markov_map):
     axes[1].imshow(-markov_map.cpu().numpy(), cmap='gray')
     axes[1].set_xlabel('Markov-map')
     axes[1].legend()
-    plt.show()
+    plt.savefig("/root/m2n2/outputs/example.png")
 
 
 def main():
     # Inputs
-    image_rgb = cv2.imread('./images/image.jpg')[:, :, ::-1]
-    point = (300, 175)
+    image_rgb = cv2.imread('./images/people.jpg')[:, :, ::-1]
+    image_rgb = cv2.resize(image_rgb,(481,321),interpolation=cv2.INTER_LINEAR)
+    point = (270, 180)
 
     # Get attention tensor
+    print("1")
     attn_aggregator = StableDiffusion2AttentionAggregator(device='cuda:0')
+    print("2")
     attention_tensor = attn_aggregator.extract_attention(image_rgb)
-
+    print("3")
     # Generate Markov-map
     A = adjust_temperature_and_ipf(attention_tensor)
     markov_map = create_markov_map_from_point(

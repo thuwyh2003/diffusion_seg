@@ -53,18 +53,18 @@ def get_point_statistics_for_each_threshold(distance_map: torch.Tensor,
 
 class M2N2SegmentationModel(object):
     def __init__(self,
-                 attention_aggregator,
-                 temperature=0.65,
-                 semantic_distance_map_relative_probability_threshold=0.3,
-                 use_floodfill=True,
-                 jbu_spatial_sigma=1.0,
-                 jbu_range_sigma=0.1,
-                 max_prompt_point_segment_area=0.4,
-                 score_prior=True,
-                 score_edge=True,
-                 score_pos=True,
-                 score_neg=True,
-                 cache_size=20):
+                attention_aggregator,
+                temperature=0.65,
+                semantic_distance_map_relative_probability_threshold=0.3,
+                use_floodfill=True,
+                jbu_spatial_sigma=1.0,
+                jbu_range_sigma=0.1,
+                max_prompt_point_segment_area=0.4,
+                score_prior=True,
+                score_edge=True,
+                score_pos=True,
+                score_neg=True,
+                cache_size=20):
 
         super().__init__()
         self.attention_aggregator = attention_aggregator
@@ -201,7 +201,7 @@ class M2N2SegmentationModel(object):
         start_attention_preparation_timer = time.time()
 
         # Get attention tensor
-        attn = self.attention_aggregator.extract_attention(img)
+        attn = self.attention_aggregator.extract_attention(img,clicks=None)    # clicks needed
         bh, bw, h, w = attn.shape
 
         # Adjust temperature and make doubly stochastic
@@ -269,9 +269,11 @@ class M2N2SegmentationModel(object):
         # ---------------------
         # Getting the attention
         # ---------------------
+        begin=time.time()
         self.prepare_cache(img)
         attn = self.get_cached_attention_tensor(img)
-
+        after_attn=time.time()
+        # print("prepare attn",after_attn-begin)
         # --------------------------------
         # Estimate segments for each point
         # --------------------------------
@@ -287,6 +289,8 @@ class M2N2SegmentationModel(object):
                 all_points=points,
                 points_in_segment=points_in_segment if label is True else [not s for s in points_in_segment]
             )
+        one_point=time.time()
+        # print(f"after point,",one_point-after_attn)
 
         # ------------------------------
         # Merging segments of each point
@@ -296,7 +300,8 @@ class M2N2SegmentationModel(object):
         pass_higher_than_negative_points = all_points_signs[min_indices.reshape(-1)].reshape(img.shape[:2])
         pass_in_segment_threshold = torch.min(distance_maps, dim=0).values <= 1.0
         segmentation = (torch.logical_and(pass_higher_than_negative_points, pass_in_segment_threshold)).long()
-
+        end_seg=time.time()
+        # print("end_seg",end_seg-one_point)
         # Write the prompt point pixel to the output (We assume the prompt pixel to be GT)
         for point, point_in_seg in zip(points, points_in_segment):
             segmentation[point[1], point[0]] = 1 if point_in_seg else 0
