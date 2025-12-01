@@ -1,3 +1,4 @@
+from configparser import Interpolation
 import gc
 import time
 from typing import List
@@ -7,7 +8,9 @@ import numpy as np
 from src.markov_map import flood_fill_with_min_threshold, create_semantic_markov_map_from_start_state,create_bidirectional_markov_map
 from src.utils import get_integer_sobel_gradient, collect_segment_border_pixels, matrix_ipf, change_temperature, create_single_point_heatmap, joint_bilateral_upsampling
 from PIL import Image
-
+import torch
+import torch.nn.functional as F
+import cv2
 def get_thresholds_with_segment_boundary_gradients(distance_map: torch.Tensor):
     # ---------------------
     # Collect gradient info
@@ -49,6 +52,22 @@ def get_point_statistics_for_each_threshold(distance_map: torch.Tensor,
         'percentage_of_positive_points_included_in_segment': torch.mean((values_positive_points[:, None] <= thresholds[None, :]).float(), dim=0),
         'no_negative_point_in_segment': (thresholds < neg_lowest_value).float()
     }
+
+def estimate_boundary_from_markov(markov_map, threshold=0.1):
+    # Sobel edge
+    sobel_x = torch.tensor([[-1,0,1],[-2,0,2],[-1,0,1]], dtype=markov_map.dtype, device=markov_map.device).unsqueeze(0).unsqueeze(0)
+    sobel_y = sobel_x.transpose(2,3)
+
+    gx = F.conv2d(markov_map.unsqueeze(0).unsqueeze(0), sobel_x, padding=1)
+    gy = F.conv2d(markov_map.unsqueeze(0).unsqueeze(0), sobel_y, padding=1)
+
+    grad_mag = torch.sqrt(gx**2 + gy**2).squeeze()
+
+    # normalize and threshold
+    grad_mag = grad_mag / grad_mag.max()
+
+    boundary = grad_mag > threshold
+    return boundary
 
 
 class M2N2SegmentationModel(object):
@@ -138,20 +157,22 @@ class M2N2SegmentationModel(object):
             threshold=self.semantic_distance_map_relative_probability_threshold
         ).reshape(h, w)
         
-        grad=torch.abs(distance_map-distance_map.mean())
-        bound=grad>0.8*grad.max()
-        Image.fromarray((bound.cpu().numpy()*255).astype(np.uint8)).save("/root/m2n2/outputs/boundary.png")
+        Image.fromarray(((distance_map).cpu().numpy()*255).astype(np.uint8)).save("/root/m2n2/outputs/forward_map.png")
+        breakpoint()
+        # grad=torch.abs(distance_map-distance_map.mean())
+        # bound=grad>0.8*grad.max()
         
+        bound=estimate_boundary_from_markov(distance_map,threshold=0.2)
+        Image.fromarray((bound.cpu().numpy()*255).astype(np.uint8)).save("/root/m2n2/outputs/boundary.png")
         distance_map_2 = create_semantic_markov_map_from_start_state(
             A=(attn.reshape(bh * bw, h * w)).T,
             start_state=bound.reshape(h*w).float(),
             threshold=0.1
         ).reshape(h, w)
-    
-        # print(distance_map,distance_map_2)
-        # breakpoint()
-        # Upscale
-        distance_map = distance_map - 0.5*distance_map_2
+        
+        distance_map = distance_map + 0.5*distance_map_2
+        
+        # upscale
         distance_map = self.upscale_to_image_resolution(distance_map, img)
         distance_map = distance_map / torch.max(distance_map)
 

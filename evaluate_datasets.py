@@ -305,7 +305,7 @@ def main():
             max_num_prompt_points=20,
             num_random_image_ids=1,
             treat_unassigned_as_background=True,
-            out_metrics_fname=f'./out/{dataset_key}_metrics_example.json'
+            out_metrics_fname=f'./out/{dataset_key}_metrics_example_lambda_0.5.json'
         )
         model.print_statistics()
         del attention_aggregator
