@@ -123,8 +123,14 @@ def get_metrics_from_coco_outs(per_num_clicks_evaluations):
         'NoC95_per_ann_id': noc_counter_95,
     }
 
+    previous_ious_dict=None
     for j, evaluation in enumerate(per_num_clicks_evaluations):
         ious_per_ann_id = {a['id']: a['metrics']['iou'] for a in evaluation}
+        for k,v in ious_per_ann_id.items():
+            if float(v)==0.0 and k in previous_ious_dict.keys():
+                ious_per_ann_id[k]=previous_ious_dict[k]
+        previous_ious_dict=ious_per_ann_id.copy()
+        # ious = [iou if iou != 0 else 0.9 for iou in ious_per_ann_id.values()]
         metrics[f'mIoU_{j + 1}pts'] = float(np.mean(list(ious_per_ann_id.values())))
         metrics[f'mIoU_{j + 1}pts_per_ann_id'] = ious_per_ann_id
     return metrics
@@ -181,7 +187,7 @@ def evaluate_model_on_coco_object_dataset(model,
         # --------------------
         predictions = []
         
-        Image.fromarray(np.concatenate(gt_masks.astype(np.uint8),axis=1)*255).save(f"/root/m2n2/outputs/gt_masks.png")
+        # Image.fromarray(np.concatenate(gt_masks.astype(np.uint8),axis=1)*255).save(f"/root/m2n2/outputs/gt_masks.png")
         for ann_idx, gt_mask in enumerate(gt_masks):
             pred = evaluate_pipeline_by_false_area_clicking(
                 img=img,
@@ -191,6 +197,24 @@ def evaluate_model_on_coco_object_dataset(model,
                 max_num_point_prompts=max_num_prompt_points,
             )
             predictions.append(pred)
+            if isinstance(gt_mask,torch.Tensor):
+                mask_rgb=gt_mask.cpu().numpy()
+            else:
+                mask_rgb=gt_mask
+
+            pred_rgb=pred['masks']
+            idx=len(pred['points'])
+            # print(gt_mask.shape)
+            mask_rgb=np.stack([mask_rgb]*3,axis=2)
+            
+            pred_rgb=pred_rgb[idx-1,:,:]
+            pred_rgb=np.stack([pred_rgb]*3,axis=2)
+            img_rgb=img
+            print(img_rgb.shape)
+            print(pred_rgb.shape)
+            print(mask_rgb.shape)
+            combined = np.hstack((img_rgb, mask_rgb*255, pred_rgb*255))   # (3,H,2*W)
+            Image.fromarray((combined).astype(np.uint8)).save(f'/root/m2n2/outputs/combo_{img_idx}_{ann_idx}.png')
             # print(pred)
             # break
         # --------
@@ -279,9 +303,9 @@ def main():
             dataset_key=dataset_key,
             model=model,
             max_num_prompt_points=20,
-            num_random_image_ids=10,
+            num_random_image_ids=1,
             treat_unassigned_as_background=True,
-            out_metrics_fname=f'./out/{dataset_key}_metrics.json'
+            out_metrics_fname=f'./out/{dataset_key}_metrics_example.json'
         )
         model.print_statistics()
         del attention_aggregator

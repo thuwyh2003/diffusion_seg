@@ -4,9 +4,9 @@ from typing import List
 import torch
 import numpy as np
 
-from src.markov_map import flood_fill_with_min_threshold, create_semantic_markov_map_from_start_state
+from src.markov_map import flood_fill_with_min_threshold, create_semantic_markov_map_from_start_state,create_bidirectional_markov_map
 from src.utils import get_integer_sobel_gradient, collect_segment_border_pixels, matrix_ipf, change_temperature, create_single_point_heatmap, joint_bilateral_upsampling
-
+from PIL import Image
 
 def get_thresholds_with_segment_boundary_gradients(distance_map: torch.Tensor):
     # ---------------------
@@ -126,7 +126,7 @@ class M2N2SegmentationModel(object):
         start_state = create_single_point_heatmap(
             point=point,
             in_shape=(img.shape[:2]),
-            out_shape=(h, w),
+            out_shape=(h, w),     # (128,128)
             device=attn.device,
             dtype=attn.dtype
         )
@@ -137,8 +137,21 @@ class M2N2SegmentationModel(object):
             start_state=start_state.reshape(h * w),
             threshold=self.semantic_distance_map_relative_probability_threshold
         ).reshape(h, w)
-
+        
+        grad=torch.abs(distance_map-distance_map.mean())
+        bound=grad>0.8*grad.max()
+        Image.fromarray((bound.cpu().numpy()*255).astype(np.uint8)).save("/root/m2n2/outputs/boundary.png")
+        
+        distance_map_2 = create_semantic_markov_map_from_start_state(
+            A=(attn.reshape(bh * bw, h * w)).T,
+            start_state=bound.reshape(h*w).float(),
+            threshold=0.1
+        ).reshape(h, w)
+    
+        # print(distance_map,distance_map_2)
+        # breakpoint()
         # Upscale
+        distance_map = distance_map - 0.5*distance_map_2
         distance_map = self.upscale_to_image_resolution(distance_map, img)
         distance_map = distance_map / torch.max(distance_map)
 
@@ -194,7 +207,7 @@ class M2N2SegmentationModel(object):
         return thresholds, scores
 
     def get_cached_attention_tensor(self, img):
-        if self.cached_attention_tensor is not None:
+        if self.cached_attention_tensor is not None:    # 尝试注释掉，让每一步click都要经过一次降噪
             return self.cached_attention_tensor
 
         # Set parameters
@@ -208,7 +221,7 @@ class M2N2SegmentationModel(object):
         attn = change_temperature(attn.reshape(bh * bw, h * w), temperature=self.temperature).reshape(bh, bw, h, w)
         attn = matrix_ipf(attn.reshape(bh * bw, h * w), iterations=200).reshape(bh, bw, h, w)
         self.cached_attention_tensor = attn
-
+        # print(self.cached_attention_tensor.shape)
         # Update statistics
         self.attention_tensor_preparation_time_total += time.time() - start_attention_preparation_timer
         self.num_attentions_loaded += 1
@@ -258,7 +271,10 @@ class M2N2SegmentationModel(object):
             best_threshold = thresholds[best_threshold_idx]
         segmentation = (distance_map <= best_threshold).long()
         adjusted_distance_map = distance_map / (torch.clip(best_threshold, 0.0000001))
-
+        # print("segmentation",segmentation.shape)
+      
+        Image.fromarray(segmentation.cpu().numpy().astype(np.uint8)*255).save("/root/m2n2/images/seg.png")
+        Image.fromarray(img).save("/root/m2n2/images/img.png")
         # Return segmentation and the score
         return segmentation, adjusted_distance_map, best_score
 
@@ -271,6 +287,7 @@ class M2N2SegmentationModel(object):
         # ---------------------
         begin=time.time()
         self.prepare_cache(img)
+        
         attn = self.get_cached_attention_tensor(img)
         after_attn=time.time()
         # print("prepare attn",after_attn-begin)

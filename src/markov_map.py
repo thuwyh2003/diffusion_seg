@@ -124,6 +124,40 @@ def flood_fill_with_min_threshold(heatmap: np.ndarray, start_point):
     return min_threshold_map
 
 
+
+def create_bidirectional_markov_map(
+        A: torch.Tensor,
+        start_state,
+        max_iterations=1000,
+        threshold=0.3,
+        linear_interpolation=True):
+    """
+    bio Markov-map: 前向（起点→均匀）+ 反向（均匀→起点）步数取平均
+    A      : (r,r) double-stochastic martix
+    start_state : (r,) one-hot 起始向量
+    return : (r,) 浮点步数，值越小越连通
+    """
+    r = A.shape[0]
+
+    # print("biomarkov")
+    # print(start_state)
+    forward_map = create_semantic_markov_map_from_start_state(
+        A, start_state, max_iterations, threshold, linear_interpolation)
+
+    #反向链：起始 = 均匀分布，矩阵 = A^T
+    uniform_state = torch.ones_like(start_state) / r
+    backward_map = create_semantic_markov_map_from_start_state(
+        A.t(), uniform_state, max_iterations, threshold, linear_interpolation)
+    print(uniform_state)
+    print(backward_map)
+    # breakpoint()
+    # ③ 融合（平均即可，也可加权或 max/min）
+    bidirectional_map = (forward_map + backward_map) / 2.0
+    return bidirectional_map
+
+
+
+
 def create_semantic_markov_map_from_start_state(A: torch.Tensor, start_state, max_iterations=1000, threshold=0.3, linear_interpolation=True):
     """
     Creates the semantic markov map vector from a given start state and transition matrix A
@@ -149,8 +183,14 @@ def create_semantic_markov_map_from_start_state(A: torch.Tensor, start_state, ma
         prev_state = state.clone()
 
         # Calculate new state
+        state_ori=state.clone()
         state = state @ A
         state = state / torch.max(state)
+        # state_fwd = state_ori @ A
+        # state_rev = state_ori - state_fwd
+        # state_ori = state_fwd + 0.2 * state_rev
+        # state_ori = state_ori / state.max()
+        # print(state,state_ori)
 
         # Get mask on where to store new result
         now_passed_mask = state > threshold

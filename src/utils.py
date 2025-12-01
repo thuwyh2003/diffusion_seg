@@ -213,6 +213,7 @@ def create_single_point_heatmap(point: [tuple, np.ndarray],
     :param out_shape: Resolution of the output shape (outH, outW)
     :return: Segmentation map in the shape of (lowH, lowW) which only segments the closest point
     """
+
     attn_coords = (np.array(out_shape)[::-1] - 1) * np.array(point) / np.array(in_shape)[::-1]
     x0 = min(max(0, int(attn_coords[0])), out_shape[1] - 1)
     y0 = min(max(0, int(attn_coords[1])), out_shape[0] - 1)

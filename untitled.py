@@ -20,8 +20,8 @@ import os
 import cv2
 from PIL import Image
 import numpy as np
-cocoGt = coco.COCO("/root/m2n2/datasets/coco/Berkeley/gt.json")
-imgIds = cocoGt.getImgIds()
+# cocoGt = coco.COCO("/root/m2n2/datasets/coco/Berkeley/gt.json")
+# imgIds = cocoGt.getImgIds()
 
 # # print(imgIds)
 # imgId=imgIds[1]
@@ -44,15 +44,54 @@ imgIds = cocoGt.getImgIds()
 #     print(cocoGt.annToMask(annotation))
 #     Image.fromarray(cocoGt.annToMask(annotation)*255).save(f"/root/m2n2/ann_mask{ann_idx}.png")
 
-img=os.listdir("/root/m2n2/datasets/coco/Berkeley/images")
-print(len(img))
+# img=os.listdir("/root/m2n2/datasets/coco/Berkeley/images")
+# print(len(img))
 
-mask=os.listdir("/root/m2n2/datasets/raw/Berkeley/masks")
-print(len(mask))
+# mask=os.listdir("/root/m2n2/datasets/raw/Berkeley/masks")
+# print(len(mask))
 
-import json
+# import json
 
-with open("/root/m2n2/datasets/coco/Berkeley/gt.json",'r') as f:
-    js=json.load(f)
-for key,value in js.items():
-    print(key,len(value))
+# with open("/root/m2n2/datasets/coco/Berkeley/gt.json",'r') as f:
+#     js=json.load(f)
+# for key,value in js.items():
+#     print(key,len(value))
+
+import torch 
+# cross=torch.randn([1,5,16384,77])
+# cross = cross.mean(dim=1)[0]                       # [16384,77]
+# # token_coord = torch.arange(77, device=cross.device).float() * (128*128 / 77)
+# # print(token_coord)
+# # token_coord = token_coord.long()                   # 77 个网格索引
+# idx=torch.linspace(0,cross.shape[0]-1,step=77,device=cross.device,dtype=torch.long)
+# # 先散回 16384 空间
+# cross_spatial = torch.zeros([16384,16384], device=cross.device)
+# cross_spatial[:,idx] = cross   # 平均像素响应
+# print(cross_spatial)
+# cross_map = cross_spatial.view(128,128,128,128)
+out_shape=tuple([128, 128])
+point=tuple([315,207])
+in_shape=tuple([500,375])
+print(np.array(in_shape)[::-1])
+print(np.array(out_shape)[::-1]-1)
+attn_coords=(np.array(out_shape)[::-1] - 1) * np.array(point) / np.array(in_shape)[::-1]
+
+x0 = min(max(0, int(attn_coords[0])), out_shape[1] - 1)
+y0 = min(max(0, int(attn_coords[1])), out_shape[0] - 1)
+x1 = min(x0 + 1, out_shape[1] - 1)
+y1 = min(y0 + 1, out_shape[0] - 1)
+factor_x = attn_coords[0] - x0
+factor_y = attn_coords[1] - y0
+print("factor_x",factor_x)
+print("factor_y",factor_y)
+inv_x = 1.0 - factor_x
+inv_y = 1.0 - factor_y
+
+seg_map = torch.zeros((out_shape[0], out_shape[1]))
+seg_map[y0, x0] += inv_x * inv_y
+seg_map[y0, x1] += factor_x * inv_y
+seg_map[y1, x0] += inv_x * factor_y
+seg_map[y1, x1] += factor_x * factor_y
+print(seg_map[50:55,104:110])
+# We normalize to get a segmentation map with max value of 1
+seg_map /= torch.max(seg_map)

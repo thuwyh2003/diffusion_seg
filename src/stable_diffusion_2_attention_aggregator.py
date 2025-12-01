@@ -8,7 +8,7 @@ import torch
 from diffusers.models.attention_processor import Attention, AttnProcessor2_0
 from diffusers.utils import deprecate
 from typing import Optional
-
+import torch.nn.functional as F
 
 class AttnProcessor2_0Wrapper(AttnProcessor2_0):
     r"""
@@ -50,7 +50,7 @@ class AttnProcessor2_0Wrapper(AttnProcessor2_0):
 
         # Calling callback (we don't want dropout, so we do this before dropout is applied)
         
-        print(self.current_callback_func)
+        # print(self.current_callback_func)
         if self.current_callback_func is not None:
             attn_weight = self.current_callback_func(self.path, attn_weight)
 
@@ -165,14 +165,14 @@ def sd2_inject_attention_wrappers(module, callback_func=None, cross_callback_fun
             exit()
         # self_wrapper = AttnProcessor2_0Wrapper(module.processor, path=path, callback_func=callback_func)
         wrapper = AttnProcessor2_0Wrapper(module.processor, path=path, callback_func=callback_func, cross_callback_func=cross_callback_func)
-        print("---module---")
-        print(module)
+        # print("---module---")
+        # print(module)
         module.set_processor(wrapper)
         collect_wrappers[path] = module.processor
         return collect_wrappers
     elif hasattr(module, 'children'):
         for k, v in list(module.named_children()):
-            print("path",path,"k",k)
+            # print("path",path,"k",k)
             # breakpoint()
             sd2_inject_attention_wrappers(v, callback_func, cross_callback_func, path + '.' + k, collect_wrappers)
     return collect_wrappers
@@ -198,7 +198,7 @@ def sd2_perform_single_image_diffusion_step(pipe, img: np.ndarray, timestep, dev
     # init_latents shape [1, 4, 96, 96], (batch_size, ?, resolution_h, resolution_w)
     init_latents = pipe.vae.config.scaling_factor * pipe.vae.encode(preprocessed_image).latent_dist.mode()
         
-    print("prompt_embeds",prompt_embeds)
+    # print("prompt_embeds",prompt_embeds)
     with torch.no_grad():
         # Do one iteration
         _ = pipe.unet(
@@ -250,7 +250,7 @@ class StableDiffusion2AttentionAggregator(object):
         self.attention_wrappers = sd2_inject_attention_wrappers(self.pipe.unet, \
                                                                 callback_func=self.collect_attention_tensors_callback,\
                                                                 cross_callback_func=self.collect_cross_attention_tensors_callback)
-        print(self.attention_wrappers)
+        # print(self.attention_wrappers)
         self.path_to_weight_dict = dict()
         for attn_key in self.attention_wrappers.keys():
             if attn_key == '.down_blocks.0.attentions.0.transformer_blocks.0.attn1':
@@ -269,11 +269,24 @@ class StableDiffusion2AttentionAggregator(object):
             
         self.cross_path_to_weight_dict = dict()
         for attn_key in self.attention_wrappers.keys():
-            if attn_key.endswith('attn2'):         
-                self.cross_path_to_weight_dict[attn_key] = 1.0
-
+            # if attn_key.endswith('attn2'):         
+            #     self.cross_path_to_weight_dict[attn_key] = 1.0
+            if attn_key == '.down_blocks.0.attentions.0.transformer_blocks.0.attn2':
+                weight = weight_down_block_0
+            elif attn_key == '.down_blocks.0.attentions.1.transformer_blocks.0.attn2':
+                weight = weight_down_block_1
+            elif attn_key == '.up_blocks.3.attentions.0.transformer_blocks.0.attn2':
+                weight = weight_up_block_0
+            elif attn_key == '.up_blocks.3.attentions.1.transformer_blocks.0.attn2':
+                weight = weight_up_block_1
+            elif attn_key == '.up_blocks.3.attentions.2.transformer_blocks.0.attn2':
+                weight = weight_up_block_2
+            else:
+                weight = 0
+            self.cross_path_to_weight_dict[attn_key]=weight
     def collect_attention_tensors_callback(self, path, x: torch.Tensor):
-
+        # print("self attention callback")
+        # print(x.shape)
         # Get the weight of this tensor
         weight = self.path_to_weight_dict[path] if path in self.path_to_weight_dict else 0
         if weight == 0:
@@ -283,9 +296,10 @@ class StableDiffusion2AttentionAggregator(object):
         attn = torch.mean(torch.mean(x.float(), dim=1), dim=0)
         width = int(round(sqrt(attn.shape[-1])))
         attn = attn.reshape(width, width, width, width)
-
+        # print(attn.shape)
+        # breakpoint()
         # We sum up directly to use less memory
-        print("self-attention callback")
+        # print("self-attention callback")
         if self.current_merged_tensor is None:
             self.current_merged_tensor = attn * weight
         else:
@@ -295,14 +309,22 @@ class StableDiffusion2AttentionAggregator(object):
         return x
     
     def collect_cross_attention_tensors_callback(self, path, x):
-        print("cross-attention callback")
+        # print("cross-attention callback")
+        # print(x.shape)
         weight = self.cross_path_to_weight_dict.get(path, 0)
         if weight == 0:
             return x
         # 同上：平均 head & batch → reshape
-        attn = torch.mean(torch.mean(x.float(), dim=1), dim=0)
-        width = int(round(sqrt(attn.shape[-1])))
-        attn = attn.reshape(width, width, width, width)   # [128,128,128,128]
+        B,HEADS,HW,C=x.shape
+        side=int(HW**0.5)
+        if side*side != HW:
+            print("warning! HW is not a square")
+        attn = x.view(B,HEADS,side,side,C)
+        
+        # target_side = 128  # 比如 128
+        # attn_resized = F.interpolate(attn.permute(0,1,4,2,3), size=(target_side,target_side), mode='bilinear', align_corners=False)
+        # attn = attn_resized.permute(0,1,3,4,2)
+        
         if self.current_cross_merged_tensor is None:
             self.current_cross_merged_tensor = attn * weight
         else:
@@ -327,8 +349,16 @@ class StableDiffusion2AttentionAggregator(object):
         # out = self.current_merged_tensor / torch.sum(self.current_merged_tensor.reshape(self.attn_target_resolution[1], self.attn_target_resolution[0], -1), dim=2)[:, :, None, None]
         A_self  = self.current_merged_tensor
         A_cross = self.current_cross_merged_tensor
+        N=int(A_cross.shape[-2])
+        
+        # 把 cross attn的 77 tokens 重采样到 N
+        A_cross_reshape=torch.zeros((N*N,N*N),device=A_cross.device).to(A_cross.dtype)
+        A_cross=A_cross.mean(dim=1)[0].view(-1,77)
+        token_coord = torch.arange(77, device=A_cross.device).float() * (128*128 / 77)
+        token_coord = token_coord.long()
+        A_cross_reshape[:,token_coord]=A_cross
+        A_cross=A_cross_reshape.view(N,N,N,N)
         A_fused = 0.6 * A_self + 0.4 * A_cross if A_cross is not None else A_self
-        print(A_self)
         out = A_fused /  torch.sum(A_fused.reshape(self.attn_target_resolution[1], self.attn_target_resolution[0], -1), dim=2)[:, :, None, None]
         return out
 
